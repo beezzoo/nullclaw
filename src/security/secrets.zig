@@ -14,6 +14,12 @@ pub const NONCE_LEN: usize = 12;
 /// Tag length
 pub const TAG_LEN: usize = ChaCha20Poly1305.tag_length;
 const KEY_ROTATION_MAX_AGE_DAYS: i64 = 90;
+
+/// Environment variable naming an externally managed key file (e.g. rendered
+/// by a secrets agent into tmpfs). When set and non-empty, the key is read
+/// ONLY from that file: it is never created, rotated, or archived, and a
+/// missing or malformed file is a hard error (fail closed).
+pub const SECRET_KEY_FILE_ENV = "NULLCLAW_SECRET_KEY_FILE";
 const NS_PER_DAY: i128 = std.time.ns_per_day;
 
 /// Encrypt data using ChaCha20-Poly1305 (Zig stdlib).
@@ -98,9 +104,49 @@ pub const SecretStore = struct {
     key_path_len: usize,
     /// Whether encryption is enabled
     enabled: bool,
+    /// Key comes from an externally managed file (NULLCLAW_SECRET_KEY_FILE):
+    /// read-only, no auto-create, no rotation, no archived-key fallback.
+    external_key: bool = false,
 
     /// Create a new secret store rooted at the given directory.
+    /// If NULLCLAW_SECRET_KEY_FILE is set (non-empty), the store uses that
+    /// file as an external read-only key instead of `<dir>/.secret_key`.
     pub fn init(dir: []const u8, enabled: bool) SecretStore {
+        var env_buf: [std_compat.fs.max_path_bytes + 64]u8 = undefined;
+        if (externalKeyPathFromEnv(&env_buf)) |path| {
+            return initExternal(path, enabled);
+        }
+        return initInDir(dir, enabled);
+    }
+
+    /// Create a store that reads its key only from `key_file` (never writes it).
+    pub fn initExternal(key_file: []const u8, enabled: bool) SecretStore {
+        var store = SecretStore{
+            .key_path_len = 0,
+            .enabled = enabled,
+            .external_key = true,
+        };
+        const len = @min(key_file.len, store.key_path_buf.len);
+        @memcpy(store.key_path_buf[0..len], key_file[0..len]);
+        store.key_path_len = len;
+        return store;
+    }
+
+    /// Returns the external key path from NULLCLAW_SECRET_KEY_FILE, or null
+    /// when the variable is unset/empty. `buf` backs the returned slice.
+    pub fn externalKeyPathFromEnv(buf: []u8) ?[]const u8 {
+        // Environ.getAlloc copies the whole environment into a map first, so a
+        // small fixed buffer is not enough; allocate, then copy into `buf`.
+        const allocator = std.heap.page_allocator;
+        const value = std_compat.process.getEnvVarOwned(allocator, SECRET_KEY_FILE_ENV) catch return null;
+        defer allocator.free(value);
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        if (trimmed.len == 0 or trimmed.len > buf.len) return null;
+        @memcpy(buf[0..trimmed.len], trimmed);
+        return buf[0..trimmed.len];
+    }
+
+    fn initInDir(dir: []const u8, enabled: bool) SecretStore {
         var store = SecretStore{
             .key_path_len = 0,
             .enabled = enabled,
@@ -158,6 +204,9 @@ pub const SecretStore = struct {
 
     pub fn rotateKey(self: *const SecretStore, allocator: std.mem.Allocator) !void {
         _ = allocator;
+        // An externally managed key is rotated at its source (secrets store),
+        // never locally: no new key file, no `.prev` archive next to it.
+        if (self.external_key) return error.ExternalKeyRotationUnsupported;
         const path = self.keyPath();
         _ = self.loadKeyFromPath(path) catch return error.KeyRotateFailed;
 
@@ -236,13 +285,18 @@ pub const SecretStore = struct {
         const nonce: [NONCE_LEN]u8 = blob[0..NONCE_LEN].*;
         const ciphertext = blob[NONCE_LEN..];
 
-        const key = try self.loadOrCreateKey();
+        // Decryption never creates a key: a fresh key cannot decrypt anything,
+        // and creating one would leave a stray .secret_key behind (e.g. a CLI
+        // run without NULLCLAW_SECRET_KEY_FILE in its environment).
+        const key = try self.loadKeyForDecrypt();
 
         // Use the top-level decrypt with a stack buffer (avoids segfault
         // in ChaCha20Poly1305.decrypt when tag verification fails with
         // heap-allocated output on Zig 0.15/macOS).
         var plain_buf: [8192]u8 = undefined;
         const decrypted = decrypt(key, nonce, ciphertext, &plain_buf) catch blk: {
+            // External keys have no local `.prev`/archived siblings to try.
+            if (self.external_key) return error.DecryptionFailed;
             const prev = self.loadPreviousKey() catch null;
             if (prev) |prev_key| {
                 const old_decrypted = decrypt(prev_key, nonce, ciphertext, &plain_buf) catch null;
@@ -305,8 +359,57 @@ pub const SecretStore = struct {
         return value.len >= 5 and std.mem.eql(u8, value[0..5], "enc2:");
     }
 
+    /// Verify that the key is usable without encrypting anything.
+    /// External mode: the file must exist and hold exactly 64 hex chars
+    /// (surrounding whitespace allowed). Local mode: no-op (the key is
+    /// created lazily on first encrypt, as before).
+    pub fn checkKey(self: *const SecretStore) !void {
+        if (!self.external_key) return;
+        _ = try self.loadExternalKey();
+    }
+
+    /// Path of the key file this store uses (no secret material).
+    pub fn keyFilePath(self: *const SecretStore) []const u8 {
+        return self.keyPath();
+    }
+
+    /// Human-readable description of a key error, safe to log (no key bytes).
+    pub fn describeKeyError(err: anyerror) []const u8 {
+        return switch (err) {
+            error.SecretKeyFileMissing => "key file does not exist or cannot be opened",
+            error.SecretKeyFileCorrupt => "key file must contain exactly 64 hex characters (32 bytes)",
+            error.SecretKeyFileUnreadable => "key file cannot be read",
+            error.DecryptionFailed => "a secret could not be decrypted with the configured key (wrong key?)",
+            error.CorruptHex, error.CiphertextTooShort => "an enc2: value in config.json is malformed",
+            error.KeyReadFailed, error.KeyCorrupt => "local .secret_key is missing, unreadable or malformed (set " ++ SECRET_KEY_FILE_ENV ++ " if the key is managed externally)",
+            else => "secret key error",
+        };
+    }
+
+    fn loadKeyForDecrypt(self: *const SecretStore) ![KEY_LEN]u8 {
+        if (self.external_key) return self.loadExternalKey();
+        return self.loadKeyFromPath(self.keyPath());
+    }
+
+    /// Read the external key. Never creates, rotates, or archives anything.
+    fn loadExternalKey(self: *const SecretStore) ![KEY_LEN]u8 {
+        const file = fs_compat.openPath(self.keyPath(), .{}) catch return error.SecretKeyFileMissing;
+        defer file.close();
+        var hex_buf: [KEY_LEN * 2 + 16]u8 = undefined;
+        const bytes_read = file.readAll(&hex_buf) catch return error.SecretKeyFileUnreadable;
+        // A full buffer means the file is longer than any valid key.
+        if (bytes_read == hex_buf.len) return error.SecretKeyFileCorrupt;
+        const hex_str = std.mem.trim(u8, hex_buf[0..bytes_read], " \t\r\n");
+        if (hex_str.len != KEY_LEN * 2) return error.SecretKeyFileCorrupt;
+        var key: [KEY_LEN]u8 = undefined;
+        _ = hexDecode(hex_str, &key) catch return error.SecretKeyFileCorrupt;
+        return key;
+    }
+
     /// Load the encryption key from disk, or create one if it doesn't exist.
+    /// External mode: read-only load, fail closed.
     fn loadOrCreateKey(self: *const SecretStore) ![KEY_LEN]u8 {
+        if (self.external_key) return self.loadExternalKey();
         const path = self.keyPath();
 
         // Try to read existing key
@@ -530,6 +633,12 @@ test "secret store different dirs cannot decrypt each other" {
     const encrypted = try store1.encryptSecret(std.testing.allocator, "secret-for-store1");
     defer std.testing.allocator.free(encrypted);
 
+    // store2 has no key yet: decryption must not create one.
+    try std.testing.expectError(error.KeyReadFailed, store2.decryptSecret(std.testing.allocator, encrypted));
+
+    // With its own (different) key, decryption fails authentication.
+    const own = try store2.encryptSecret(std.testing.allocator, "secret-for-store2");
+    defer std.testing.allocator.free(own);
     const result = store2.decryptSecret(std.testing.allocator, encrypted);
     try std.testing.expectError(error.DecryptionFailed, result);
 }
@@ -890,4 +999,168 @@ test "ChaCha20Poly1305.decrypt tag failure returns DecryptionFailed not segfault
     tampered3[0] ^= 0xFF;
     var pt_buf3: [64]u8 = undefined;
     try std.testing.expectError(error.DecryptionFailed, decrypt(key, nonce, tampered3[0..ct.len], &pt_buf3));
+}
+
+// ── External key file (NULLCLAW_SECRET_KEY_FILE) ───────────────────────
+
+fn writeTestFile(dir: anytype, name: []const u8, content: []const u8) !void {
+    try @import("compat").fs.Dir.wrap(dir).writeFile(.{ .sub_path = name, .data = content });
+}
+
+test "external key store roundtrips with a provided key file" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try @import("compat").fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+
+    try writeTestFile(tmp_dir.dir, "secret.key", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n");
+    const key_path = try std_compat.fs.path.join(std.testing.allocator, &.{ tmp_path, "secret.key" });
+    defer std.testing.allocator.free(key_path);
+
+    const store = SecretStore.initExternal(key_path, true);
+    try store.checkKey();
+    const encrypted = try store.encryptSecret(std.testing.allocator, "ext-secret");
+    defer std.testing.allocator.free(encrypted);
+    try std.testing.expect(SecretStore.isEncrypted(encrypted));
+    const decrypted = try store.decryptSecret(std.testing.allocator, encrypted);
+    defer std.testing.allocator.free(decrypted);
+    try std.testing.expectEqualStrings("ext-secret", decrypted);
+
+    // No local key material is created next to the external key.
+    const local_store = SecretStore.initInDir(tmp_path, true);
+    try std.testing.expectError(error.KeyReadFailed, local_store.loadKeyFromPath(local_store.keyPath()));
+}
+
+test "external key store missing file fails closed without creating it" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try @import("compat").fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    const key_path = try std_compat.fs.path.join(std.testing.allocator, &.{ tmp_path, "missing.key" });
+    defer std.testing.allocator.free(key_path);
+
+    const store = SecretStore.initExternal(key_path, true);
+    try std.testing.expectError(error.SecretKeyFileMissing, store.checkKey());
+    try std.testing.expectError(error.SecretKeyFileMissing, store.encryptSecret(std.testing.allocator, "x"));
+    if (fs_compat.openPath(key_path, .{})) |f| {
+        f.close();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+test "external key store rejects malformed key files" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try @import("compat").fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+
+    const cases = [_][]const u8{
+        "", // empty
+        "0011", // too short (must not silently use a partial key)
+        "zz112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", // not hex
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00", // too long
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" ++ ("0" ** 64), // way too long
+    };
+    for (cases) |content| {
+        try writeTestFile(tmp_dir.dir, "bad.key", content);
+        const key_path = try std_compat.fs.path.join(std.testing.allocator, &.{ tmp_path, "bad.key" });
+        defer std.testing.allocator.free(key_path);
+        const store = SecretStore.initExternal(key_path, true);
+        try std.testing.expectError(error.SecretKeyFileCorrupt, store.checkKey());
+    }
+}
+
+test "external key store refuses rotation and does not archive" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try @import("compat").fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+
+    const key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    try writeTestFile(tmp_dir.dir, "secret.key", key_hex);
+    const key_path = try std_compat.fs.path.join(std.testing.allocator, &.{ tmp_path, "secret.key" });
+    defer std.testing.allocator.free(key_path);
+
+    const store = SecretStore.initExternal(key_path, true);
+    try std.testing.expectError(error.ExternalKeyRotationUnsupported, store.rotateKey(std.testing.allocator));
+
+    // Key file untouched, no .prev sibling.
+    const content = try fs_compat.readFileAlloc(tmp_dir.dir, std.testing.allocator, "secret.key", 128);
+    defer std.testing.allocator.free(content);
+    try std.testing.expectEqualStrings(key_hex, content);
+    var prev_buf: [std_compat.fs.max_path_bytes]u8 = undefined;
+    const prev_path = try store.prevKeyPath(&prev_buf);
+    try std.testing.expectError(error.KeyReadFailed, store.loadKeyFromPath(prev_path));
+}
+
+test "external key store wrong key fails decryption without archive fallback" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try @import("compat").fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+
+    try writeTestFile(tmp_dir.dir, "a.key", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
+    try writeTestFile(tmp_dir.dir, "b.key", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100");
+    const a_path = try std_compat.fs.path.join(std.testing.allocator, &.{ tmp_path, "a.key" });
+    defer std.testing.allocator.free(a_path);
+    const b_path = try std_compat.fs.path.join(std.testing.allocator, &.{ tmp_path, "b.key" });
+    defer std.testing.allocator.free(b_path);
+
+    const store_a = SecretStore.initExternal(a_path, true);
+    const encrypted = try store_a.encryptSecret(std.testing.allocator, "only-a");
+    defer std.testing.allocator.free(encrypted);
+
+    const store_b = SecretStore.initExternal(b_path, true);
+    try std.testing.expectError(error.DecryptionFailed, store_b.decryptSecret(std.testing.allocator, encrypted));
+}
+
+test "SecretStore.init uses NULLCLAW_SECRET_KEY_FILE when set" {
+    // Regression: the env lookup used a FixedBufferAllocator too small for
+    // Environ.getAlloc (which copies the whole environment), so the variable
+    // was silently ignored and the local .secret_key was used instead.
+    const platform = @import("../platform.zig");
+    if (std_compat.process.getEnvVarOwned(std.testing.allocator, SECRET_KEY_FILE_ENV)) |v| {
+        std.testing.allocator.free(v);
+        return error.SkipZigTest;
+    } else |_| {}
+    try platform.setProcessEnv(std.testing.allocator, SECRET_KEY_FILE_ENV, "/run/secrets/test/secret.key");
+    defer platform.setProcessEnv(std.testing.allocator, SECRET_KEY_FILE_ENV, null) catch {};
+
+    const store = SecretStore.init("/nonexistent-nullclaw-test-dir", true);
+    try std.testing.expect(store.external_key);
+    try std.testing.expectEqualStrings("/run/secrets/test/secret.key", store.keyFilePath());
+    try std.testing.expectError(error.SecretKeyFileMissing, store.checkKey());
+
+    try platform.setProcessEnv(std.testing.allocator, SECRET_KEY_FILE_ENV, "");
+    const local = SecretStore.init("/nonexistent-nullclaw-test-dir", true);
+    try std.testing.expect(!local.external_key);
+}
+
+test "external key path from env is null when unset" {
+    var buf: [256]u8 = undefined;
+    // Test environments do not set NULLCLAW_SECRET_KEY_FILE.
+    if (std_compat.process.getEnvVarOwned(std.testing.allocator, SECRET_KEY_FILE_ENV)) |v| {
+        std.testing.allocator.free(v);
+        return error.SkipZigTest;
+    } else |_| {}
+    try std.testing.expect(SecretStore.externalKeyPathFromEnv(&buf) == null);
+}
+
+test "secret store decrypt does not create a missing local key" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try @import("compat").fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+
+    const store = SecretStore.initInDir(tmp_path, true);
+    // Well-formed enc2 blob (nonce + tag), no key on disk.
+    const blob = "enc2:" ++ ("00" ** (NONCE_LEN + TAG_LEN + 1));
+    try std.testing.expectError(error.KeyReadFailed, store.decryptSecret(std.testing.allocator, blob));
+    try std.testing.expectError(error.KeyReadFailed, store.loadKeyFromPath(store.keyPath()));
+}
+
+test "local secret store checkKey is a no-op" {
+    const store = SecretStore.initInDir("/nonexistent-nullclaw-test-dir", true);
+    try store.checkKey();
+    try std.testing.expect(!store.external_key);
 }

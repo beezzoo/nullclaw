@@ -44,7 +44,7 @@ const Command = enum {
 };
 
 const SERVICE_SUBCOMMANDS = "install|start|stop|restart|status|uninstall";
-const CONFIG_SUBCOMMANDS = "show|get|set|unset|reload|validate";
+const CONFIG_SUBCOMMANDS = "show|get|set|unset|reload|validate|reseal";
 const CRON_SUBCOMMANDS = "list|get|status|add|add-agent|once|once-agent|remove|pause|resume|run|update|runs";
 const CHANNEL_SUBCOMMANDS = "list|info|start|status|add|remove";
 const SKILLS_SUBCOMMANDS = "list|install|remove|info";
@@ -4174,8 +4174,45 @@ fn printConfigUsage() void {
         \\  unset <path> [--json]          Remove/reset a dotted config value
         \\  reload [--json]                Re-read config.json from disk
         \\  validate [json] [--json]       Validate current or proposed config JSON
+        \\  reseal                         Re-save config.json: secrets -> enc2:, paired_tokens -> hashes
         \\
     , .{CONFIG_SUBCOMMANDS}), .{});
+}
+
+/// `nullclaw config reseal`: load config.json (decrypting every secret) and
+/// save it back so all secrets become `enc2:` and paired tokens are hashed.
+/// Output lists field paths and counters only — never secret values.
+fn runConfigReseal(allocator: std.mem.Allocator) void {
+    var cfg = yc.config.Config.load(allocator) catch |err| {
+        // Config.load already printed the key/decryption reason, if any.
+        std.debug.print("config reseal: failed to load config: {s}\n", .{@errorName(err)});
+        std_compat.process.exit(1);
+    };
+    defer cfg.deinit();
+
+    if (std_compat.fs.openFileAbsolute(cfg.config_path, .{})) |file| {
+        file.close();
+    } else |_| {
+        std.debug.print("config reseal: {s} does not exist -- nothing to reseal\n", .{cfg.config_path});
+        std_compat.process.exit(1);
+    }
+
+    var report = yc.config_reseal.reseal(allocator, &cfg) catch |err| {
+        const reason = switch (err) {
+            error.EncryptionDisabled => "secrets.encrypt is false; refusing to re-save secrets as plaintext (set secrets.encrypt=true first)",
+            error.PairedTokensNotHashed => "gateway.paired_tokens still contain unhashed values after save",
+            else => yc.security.secrets.SecretStore.describeKeyError(err),
+        };
+        std.debug.print("config reseal: failed: {s} ({s})\n", .{ reason, @errorName(err) });
+        std_compat.process.exit(1);
+    };
+    defer report.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    yc.config_reseal.printReport(&out.writer, cfg.config_path, &report) catch std_compat.process.exit(1);
+    printStdoutBytes(out.written());
+    if (report.plaintext_suspects.len > 0) std_compat.process.exit(2);
 }
 
 fn runConfig(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
@@ -4185,6 +4222,15 @@ fn runConfig(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
     }
 
     const subcmd = sub_args[0];
+
+    if (std.mem.eql(u8, subcmd, "reseal")) {
+        if (sub_args.len != 1) {
+            printConfigUsage();
+            std_compat.process.exit(1);
+        }
+        runConfigReseal(allocator);
+        return;
+    }
 
     if (std.mem.eql(u8, subcmd, "show")) {
         if (sub_args.len > 2 or (sub_args.len == 2 and !std.mem.eql(u8, sub_args[1], "--json"))) {

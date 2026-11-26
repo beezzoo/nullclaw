@@ -155,7 +155,12 @@ fn loadConfigForFromJson(allocator: std.mem.Allocator, custom_home: ?[]const u8)
     if (custom_home) |home_dir| {
         return initConfigWithCustomHome(allocator, home_dir);
     }
-    return Config.load(allocator) catch try onboard.initFreshConfig(allocator);
+    return Config.load(allocator) catch |err| switch (err) {
+        // Never replace a real config with a fresh one just because its
+        // secrets cannot be decrypted (missing/wrong external key).
+        error.SecretKeyUnavailable, error.SecretDecryptionFailed => return err,
+        else => try onboard.initFreshConfig(allocator),
+    };
 }
 
 fn providerBaseUrlForKey(cfg: *const Config, provider_key: []const u8) ?[]const u8 {

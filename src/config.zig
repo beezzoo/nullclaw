@@ -480,6 +480,11 @@ pub const Config = struct {
         const config_path = try config_paths.pathFromConfigDir(allocator, config_dir, "config.json");
         const default_workspace_dir = try config_paths.defaultWorkspaceDirFromConfigDir(allocator, config_dir);
 
+        // Externally managed key (NULLCLAW_SECRET_KEY_FILE): fail closed
+        // before reading config, so a missing/malformed key never degrades
+        // into a half-loaded config or a silently auto-created local key.
+        try checkExternalSecretKey(config_dir);
+
         var cfg = Config{
             .workspace_dir = default_workspace_dir, // temporarily set to default
             .config_path = config_path,
@@ -494,6 +499,16 @@ pub const Config = struct {
             cfg.parseJson(content) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
+                    // A secret that cannot be decrypted is fatal: falling back
+                    // to defaults would run without credentials and a later
+                    // save() would overwrite the real config.
+                    if (isSecretKeyError(err)) {
+                        std.debug.print("Error: cannot decrypt secrets in {s}: {s}\n", .{
+                            config_path,
+                            secrets.SecretStore.describeKeyError(err),
+                        });
+                        return error.SecretDecryptionFailed;
+                    }
                     // Log parse errors so users can diagnose corrupted or
                     // invalid configuration files. We still fall back to
                     // defaults so the CLI remains usable, but the warning
@@ -542,6 +557,34 @@ pub const Config = struct {
         cfg.syncFlatFields();
 
         return cfg;
+    }
+
+    fn isSecretKeyError(err: anyerror) bool {
+        return err == error.DecryptionFailed or
+            err == error.CorruptHex or
+            err == error.CiphertextTooShort or
+            err == error.KeyReadFailed or
+            err == error.KeyCorrupt or
+            err == error.KeyWriteFailed or
+            err == error.SecretKeyFileMissing or
+            err == error.SecretKeyFileCorrupt or
+            err == error.SecretKeyFileUnreadable;
+    }
+
+    /// When NULLCLAW_SECRET_KEY_FILE is set, verify the key file is present
+    /// and well-formed; print a clear error (path + reason, never key bytes)
+    /// and return error.SecretKeyUnavailable otherwise. No-op when unset.
+    pub fn checkExternalSecretKey(config_dir: []const u8) !void {
+        const key_store = secrets.SecretStore.init(config_dir, true);
+        if (!key_store.external_key) return;
+        key_store.checkKey() catch |err| {
+            std.debug.print("Error: {s}={s}: {s}. Refusing to start without the secret key.\n", .{
+                secrets.SECRET_KEY_FILE_ENV,
+                key_store.keyFilePath(),
+                secrets.SecretStore.describeKeyError(err),
+            });
+            return error.SecretKeyUnavailable;
+        };
     }
 
     /// Free all memory owned by this config (arena + heap pointer).
@@ -688,9 +731,51 @@ pub const Config = struct {
         try w.writeAll(trailing);
     }
 
-    fn writeChannelAccounts(allocator: std.mem.Allocator, w: *std.Io.Writer, channel_name: []const u8, accounts: anytype) !void {
+    /// Return a copy of a channel config with every field listed in the type's
+    /// `secret_fields` passed through `store.encryptSecret` (a no-op copy when
+    /// `secrets.encrypt` is off). Nested slices of types that declare their own
+    /// `secret_fields` (e.g. `WebConfig.tokens`) are copied and encrypted too.
+    /// All allocations come from `scratch`; callers free it wholesale.
+    fn encryptChannelSecrets(
+        comptime T: type,
+        scratch: std.mem.Allocator,
+        store: *const secrets.SecretStore,
+        value: T,
+    ) !T {
+        if (comptime !@hasDecl(T, "secret_fields")) return value;
+        var out = value;
+        inline for (T.secret_fields) |name| {
+            const FieldT = @FieldType(T, name);
+            if (FieldT == []const u8) {
+                @field(out, name) = try store.encryptSecret(scratch, @field(value, name));
+            } else if (FieldT == ?[]const u8) {
+                if (@field(value, name)) |plain| {
+                    @field(out, name) = try store.encryptSecret(scratch, plain);
+                }
+            } else {
+                const Elem = @typeInfo(FieldT).pointer.child;
+                const src = @field(value, name);
+                const copy = try scratch.alloc(Elem, src.len);
+                for (src, 0..) |item, i| copy[i] = try encryptChannelSecrets(Elem, scratch, store, item);
+                @field(out, name) = copy;
+            }
+        }
+        return out;
+    }
+
+    fn writeChannelAccounts(
+        allocator: std.mem.Allocator,
+        w: *std.Io.Writer,
+        store: *const secrets.SecretStore,
+        channel_name: []const u8,
+        accounts: anytype,
+    ) !void {
+        var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+        defer scratch_arena.deinit();
+        const Account = @typeInfo(@TypeOf(accounts)).pointer.child;
         try w.print("    \"{s}\": {{\n      \"accounts\": {{", .{channel_name});
-        for (accounts, 0..) |account, i| {
+        for (accounts, 0..) |plain_account, i| {
+            const account = try encryptChannelSecrets(Account, scratch_arena.allocator(), store, plain_account);
             if (i == 0) {
                 try w.print("\n", .{});
             } else {
@@ -755,7 +840,7 @@ pub const Config = struct {
         try w.print("\n      }}\n    }}", .{});
     }
 
-    fn writeChannelsSection(self: *const Config, w: *std.Io.Writer) !void {
+    fn writeChannelsSection(self: *const Config, w: *std.Io.Writer, store: *const secrets.SecretStore) !void {
         try w.print("  \"channels\": {{\n", .{});
 
         var wrote_any = false;
@@ -782,12 +867,15 @@ pub const Config = struct {
                 .pointer => |ptr| {
                     if (ptr.size == .slice and channel_value.len > 0) {
                         try writeChannelFieldSeparator(w, wrote_any);
-                        try writeChannelAccounts(self.allocator, w, field.name, channel_value);
+                        try writeChannelAccounts(self.allocator, w, store, field.name, channel_value);
                         wrote_any = true;
                     }
                 },
-                .optional => {
-                    if (channel_value) |val| {
+                .optional => |opt| {
+                    if (channel_value) |plain_val| {
+                        var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
+                        defer scratch_arena.deinit();
+                        const val = try encryptChannelSecrets(opt.child, scratch_arena.allocator(), store, plain_val);
                         try writeChannelFieldSeparator(w, wrote_any);
                         try w.print("    \"{s}\": ", .{field.name});
                         try writePrettyJsonInline(self.allocator, w, val, "    ");
@@ -1402,10 +1490,11 @@ pub const Config = struct {
             .vision_disabled_models = self.agent.vision_disabled_models,
             .auto_disable_vision_on_error = self.agent.auto_disable_vision_on_error,
             .enable_pii_redaction = self.agent.enable_pii_redaction,
+            .tool_filter_groups = self.agent.tool_filter_groups,
         }, ",\n");
 
         // Channels
-        try self.writeChannelsSection(w);
+        try self.writeChannelsSection(w, &store);
 
         var serialized_memory = self.memory;
         if (serialized_memory.search.store.qdrant_api_key.len > 0) {
@@ -2362,7 +2451,9 @@ test "save writes configured telegram channel account" {
     try std.testing.expect(std.mem.indexOf(u8, content, "\"accounts\": {") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"main\": {") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"account_id\": \"main\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, content, "\"bot_token\": \"123:ABC\"") != null);
+    // Channel secrets are persisted as enc2: ciphertext (secrets.encrypt defaults to true).
+    try std.testing.expect(std.mem.indexOf(u8, content, "123:ABC") == null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"bot_token\": \"enc2:") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"interactive\": {") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"enabled\": true") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"ttl_secs\": 120") != null);
@@ -6649,6 +6740,216 @@ test "save encrypts persisted api keys and parse decrypts them" {
     try std.testing.expectEqualStrings("cloudflare-secret", loaded.tunnel.cloudflare.?.token.?);
     try std.testing.expectEqualStrings("ngrok-secret", loaded.tunnel.ngrok.?.auth_token.?);
     try std.testing.expectEqualStrings("tskey-secret", loaded.tunnel.tailscale.?.auth_key.?);
+}
+
+test "save encrypts channel secrets and parse decrypts them" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base});
+    defer allocator.free(config_path);
+
+    var cfg = Config{
+        .workspace_dir = base,
+        .config_path = config_path,
+        .allocator = allocator,
+    };
+    cfg.channels.telegram = &.{.{
+        .account_id = "main",
+        .bot_token = "tg-bot-secret",
+        .webhook_secret = "tg-webhook-secret-0123456789",
+    }};
+    cfg.channels.discord = &.{.{ .account_id = "main", .token = "dc-token-secret" }};
+    cfg.channels.slack = &.{.{
+        .account_id = "main",
+        .bot_token = "xoxb-secret",
+        .app_token = "xapp-secret",
+        .signing_secret = "slack-signing-secret",
+    }};
+    cfg.channels.webhook = .{ .port = 8080, .secret = "webhook-ch-secret" };
+    cfg.channels.irc = &.{.{
+        .account_id = "main",
+        .host = "irc.example.com",
+        .nick = "bot",
+        .server_password = "irc-server-secret",
+        .nickserv_password = "irc-nickserv-secret",
+        .sasl_password = "irc-sasl-secret",
+    }};
+    cfg.channels.email = &.{.{ .account_id = "main", .username = "user_a", .password = "email-pass-secret" }};
+    cfg.channels.web = &.{.{
+        .account_id = "main",
+        .auth_token = "web-auth-secret-0123456789",
+        .relay_token = "web-relay-secret",
+        .tokens = &.{
+            .{ .token = "web-identity-secret-a", .canonical = "user_a" },
+            .{ .token_env = "WEB_TOKEN_B", .canonical = "user_b" },
+        },
+    }};
+    try cfg.save();
+
+    const content = try fs_compat.readFileAlloc(tmp.dir, allocator, "config.json", 256 * 1024);
+    defer allocator.free(content);
+
+    const secret_values = [_][]const u8{
+        "tg-bot-secret",     "tg-webhook-secret-0123456789", "dc-token-secret",
+        "xoxb-secret",       "xapp-secret",                  "slack-signing-secret",
+        "webhook-ch-secret", "irc-server-secret",            "irc-nickserv-secret",
+        "irc-sasl-secret",   "email-pass-secret",            "web-auth-secret-0123456789",
+        "web-relay-secret",  "web-identity-secret-a",
+    };
+    for (secret_values) |secret| {
+        try std.testing.expect(std.mem.indexOf(u8, content, secret) == null);
+    }
+    // Non-secret fields stay readable.
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"token_env\": \"WEB_TOKEN_B\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"canonical\": \"user_a\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"username\": \"user_a\"") != null);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var loaded = Config{
+        .workspace_dir = base,
+        .config_path = config_path,
+        .allocator = arena.allocator(),
+    };
+    try loaded.parseJson(content);
+
+    try std.testing.expectEqualStrings("tg-bot-secret", loaded.channels.telegram[0].bot_token);
+    try std.testing.expectEqualStrings("tg-webhook-secret-0123456789", loaded.channels.telegram[0].webhook_secret.?);
+    try std.testing.expectEqualStrings("dc-token-secret", loaded.channels.discord[0].token);
+    try std.testing.expectEqualStrings("xoxb-secret", loaded.channels.slack[0].bot_token);
+    try std.testing.expectEqualStrings("xapp-secret", loaded.channels.slack[0].app_token.?);
+    try std.testing.expectEqualStrings("slack-signing-secret", loaded.channels.slack[0].signing_secret.?);
+    try std.testing.expectEqualStrings("webhook-ch-secret", loaded.channels.webhook.?.secret.?);
+    try std.testing.expectEqualStrings("irc-server-secret", loaded.channels.irc[0].server_password.?);
+    try std.testing.expectEqualStrings("irc-nickserv-secret", loaded.channels.irc[0].nickserv_password.?);
+    try std.testing.expectEqualStrings("irc-sasl-secret", loaded.channels.irc[0].sasl_password.?);
+    try std.testing.expectEqualStrings("email-pass-secret", loaded.channels.email[0].password);
+    try std.testing.expectEqualStrings("web-auth-secret-0123456789", loaded.channels.web[0].auth_token.?);
+    try std.testing.expectEqualStrings("web-relay-secret", loaded.channels.web[0].relay_token.?);
+    try std.testing.expectEqualStrings("web-identity-secret-a", loaded.channels.web[0].tokens[0].token.?);
+    try std.testing.expect(loaded.channels.web[0].tokens[1].token == null);
+    try std.testing.expectEqualStrings("WEB_TOKEN_B", loaded.channels.web[0].tokens[1].token_env.?);
+
+    // load -> save -> load again: still encrypted on disk, same plaintext in memory.
+    try loaded.save();
+    const content2 = try fs_compat.readFileAlloc(tmp.dir, allocator, "config.json", 256 * 1024);
+    defer allocator.free(content2);
+    for (secret_values) |secret| {
+        try std.testing.expect(std.mem.indexOf(u8, content2, secret) == null);
+    }
+    var arena2 = std.heap.ArenaAllocator.init(allocator);
+    defer arena2.deinit();
+    var loaded2 = Config{
+        .workspace_dir = base,
+        .config_path = config_path,
+        .allocator = arena2.allocator(),
+    };
+    try loaded2.parseJson(content2);
+    try std.testing.expectEqualStrings("tg-bot-secret", loaded2.channels.telegram[0].bot_token);
+    try std.testing.expectEqualStrings("web-identity-secret-a", loaded2.channels.web[0].tokens[0].token.?);
+}
+
+test "save roundtrip preserves agent.tool_filter_groups" {
+    // Regression: Config.save dropped agent.tool_filter_groups, so any re-save
+    // (including `config reseal`) silently removed the tool filter config.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base});
+    defer allocator.free(config_path);
+
+    var cfg = Config{ .workspace_dir = base, .config_path = config_path, .allocator = allocator };
+    cfg.agent.tool_filter_groups = &.{
+        .{ .mode = .always, .tools = &.{"mcp_core_*"} },
+        .{ .mode = .dynamic, .tools = &.{"mcp_mail_*"}, .keywords = &.{ "email", "inbox" } },
+    };
+    try cfg.save();
+
+    const content = try fs_compat.readFileAlloc(tmp.dir, allocator, "config.json", 256 * 1024);
+    defer allocator.free(content);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var loaded = Config{ .workspace_dir = base, .config_path = config_path, .allocator = arena.allocator() };
+    try loaded.parseJson(content);
+
+    const groups = loaded.agent.tool_filter_groups;
+    try std.testing.expectEqual(@as(usize, 2), groups.len);
+    try std.testing.expectEqual(ToolFilterGroupMode.always, groups[0].mode);
+    try std.testing.expectEqualStrings("mcp_core_*", groups[0].tools[0]);
+    try std.testing.expectEqual(ToolFilterGroupMode.dynamic, groups[1].mode);
+    try std.testing.expectEqualStrings("inbox", groups[1].keywords[1]);
+}
+
+test "parse keeps plaintext channel secrets from legacy configs" {
+    // Migration: configs written before channel secrets were encrypted must load unchanged.
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = arena.allocator() };
+    try cfg.parseJson(
+        \\{"channels": {"telegram": {"accounts": {"main": {"bot_token": "123:LEGACY"}}}, "webhook": {"port": 8080, "secret": "legacy-webhook"}}}
+    );
+    try std.testing.expectEqualStrings("123:LEGACY", cfg.channels.telegram[0].bot_token);
+    try std.testing.expectEqualStrings("legacy-webhook", cfg.channels.webhook.?.secret.?);
+}
+
+test "parse leaves default channel secret literals untouched" {
+    // Regression guard: decryptChannelSecrets must not free default literals
+    // (e.g. WeixinConfig.token = "") for accounts that omit the field.
+    const allocator = std.testing.allocator;
+    var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = allocator };
+    try cfg.parseJson(
+        \\{"channels": {"weixin": {"accounts": {"main": {}}}}}
+    );
+    try std.testing.expectEqualStrings("", cfg.channels.weixin[0].token);
+    for (cfg.channels.weixin) |acc| {
+        allocator.free(acc.account_id);
+    }
+    allocator.free(cfg.channels.weixin);
+}
+
+test "parse fails on channel secret encrypted with another key" {
+    const allocator = std.testing.allocator;
+    var tmp_a = std.testing.tmpDir(.{});
+    defer tmp_a.cleanup();
+    var tmp_b = std.testing.tmpDir(.{});
+    defer tmp_b.cleanup();
+    const base_a = try @import("compat").fs.Dir.wrap(tmp_a.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base_a);
+    const base_b = try @import("compat").fs.Dir.wrap(tmp_b.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base_b);
+
+    const store_a = secrets.SecretStore.init(base_a, true);
+    const enc = try store_a.encryptSecret(allocator, "123:ABC");
+    defer allocator.free(enc);
+    // Give B its own (different) key.
+    const store_b = secrets.SecretStore.init(base_b, true);
+    const enc_b = try store_b.encryptSecret(allocator, "other");
+    defer allocator.free(enc_b);
+
+    const json = try std.fmt.allocPrint(allocator, "{{\"channels\": {{\"telegram\": {{\"accounts\": {{\"main\": {{\"bot_token\": \"{s}\"}}}}}}}}}}", .{enc});
+    defer allocator.free(json);
+    const config_path_b = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base_b});
+    defer allocator.free(config_path_b);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var cfg = Config{ .workspace_dir = base_b, .config_path = config_path_b, .allocator = arena.allocator() };
+    try std.testing.expectError(error.DecryptionFailed, cfg.parseJson(json));
+    try std.testing.expect(Config.isSecretKeyError(error.DecryptionFailed));
+    try std.testing.expect(!Config.isSecretKeyError(error.OutOfMemory));
+}
+
+test "checkExternalSecretKey is a no-op without NULLCLAW_SECRET_KEY_FILE" {
+    var buf: [256]u8 = undefined;
+    if (secrets.SecretStore.externalKeyPathFromEnv(&buf) != null) return error.SkipZigTest;
+    try Config.checkExternalSecretKey("/nonexistent-nullclaw-test-dir");
 }
 
 test "json parse tools.media.audio section" {

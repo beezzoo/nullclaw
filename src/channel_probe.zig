@@ -10,6 +10,7 @@ const config_mod = @import("config.zig");
 const config_types = @import("config_types.zig");
 const channel_catalog = @import("channel_catalog.zig");
 const http_util = @import("http_util.zig");
+const secrets = @import("security/secrets.zig");
 
 const ProbeResult = struct {
     channel: []const u8,
@@ -25,6 +26,7 @@ const ReadConfigError = error{
     ConfigRootNotObject,
     MissingChannels,
     InvalidChannels,
+    SecretDecryptFailed,
 };
 
 const ParsedChannels = struct {
@@ -995,9 +997,33 @@ fn probeChannel(
     return validateConfigOnlyChannel(channel, account, account_obj);
 }
 
+/// Replace every `enc2:` string under `value` with its plaintext, so probes
+/// see the same credentials the runtime does. Allocates from `allocator`
+/// (the parsed tree's arena).
+fn decryptEncryptedStrings(
+    allocator: std.mem.Allocator,
+    store: *const secrets.SecretStore,
+    value: *std.json.Value,
+) !void {
+    switch (value.*) {
+        .string => |str| {
+            if (secrets.SecretStore.isEncrypted(str)) {
+                value.* = .{ .string = try store.decryptSecret(allocator, str) };
+            }
+        },
+        .array => |*arr| for (arr.items) |*item| try decryptEncryptedStrings(allocator, store, item),
+        .object => |*obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| try decryptEncryptedStrings(allocator, store, entry.value_ptr);
+        },
+        else => {},
+    }
+}
+
 fn readChannelsObject(allocator: std.mem.Allocator) ReadConfigError!ParsedChannels {
     var cfg = config_mod.Config.load(allocator) catch return error.ConfigLoadFailed;
     defer cfg.deinit();
+    const store = secrets.SecretStore.init(std_compat.fs.path.dirname(cfg.config_path) orelse ".", true);
 
     const file = std_compat.fs.openFileAbsolute(cfg.config_path, .{}) catch return error.ConfigReadFailed;
     defer file.close();
@@ -1019,10 +1045,15 @@ fn readChannelsObject(allocator: std.mem.Allocator) ReadConfigError!ParsedChanne
         parsed.deinit();
         return error.InvalidChannels;
     }
+    const channels_ptr = parsed.value.object.getPtr("channels").?;
+    decryptEncryptedStrings(parsed.arena.allocator(), &store, channels_ptr) catch {
+        parsed.deinit();
+        return error.SecretDecryptFailed;
+    };
 
     return .{
         .parsed = parsed,
-        .channels = channels_value.object,
+        .channels = channels_ptr.object,
     };
 }
 
@@ -1077,6 +1108,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
             error.ConfigRootNotObject => "config_root_invalid",
             error.MissingChannels => "channel_not_configured",
             error.InvalidChannels => "channels_section_invalid",
+            error.SecretDecryptFailed => "secret_decrypt_failed",
         };
         try writeResult(fail(ch, acc, reason));
         return;
@@ -1205,4 +1237,26 @@ test "oneBotResponseLooksHealthy validates retcode and status" {
 
     const bad_payload = "{\"status\":\"failed\",\"retcode\":1400}";
     try std.testing.expect(!oneBotResponseLooksHealthy(allocator, bad_payload));
+}
+
+test "decryptEncryptedStrings decrypts enc2 values and keeps plaintext" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+
+    const store = secrets.SecretStore.init(base, true);
+    const enc = try store.encryptSecret(allocator, "123:ABC");
+    defer allocator.free(enc);
+
+    const json = try std.fmt.allocPrint(allocator, "{{\"telegram\": {{\"accounts\": {{\"main\": {{\"bot_token\": \"{s}\", \"allow_from\": [\"plain\"]}}}}}}}}", .{enc});
+    defer allocator.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+
+    try decryptEncryptedStrings(parsed.arena.allocator(), &store, &parsed.value);
+    const account = resolveChannelAccountObject(parsed.value.object, "telegram", "main").?;
+    try std.testing.expectEqualStrings("123:ABC", nonEmptyString(account, "bot_token").?);
+    try std.testing.expectEqualStrings("plain", account.get("allow_from").?.array.items[0].string);
 }

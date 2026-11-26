@@ -206,6 +206,37 @@ fn decryptSecretField(allocator: std.mem.Allocator, config_path: []const u8, val
     return try store.decryptSecret(allocator, value);
 }
 
+/// Replace an `enc2:` value in `slot` with its plaintext. Plaintext values are
+/// left untouched, so configs written before channel secrets were encrypted
+/// keep loading (migration). Only `enc2:` values are freed/replaced: they
+/// always come from parsed JSON, while plaintext slots may be default literals.
+fn decryptSecretSlot(allocator: std.mem.Allocator, config_path: []const u8, slot: *[]const u8) !void {
+    if (!secrets.SecretStore.isEncrypted(slot.*)) return;
+    const plain = try decryptSecretField(allocator, config_path, slot.*);
+    allocator.free(slot.*);
+    slot.* = plain;
+}
+
+/// Decrypt the fields a channel config type lists in `secret_fields`,
+/// recursing into slices of nested types that declare their own list
+/// (e.g. `WebConfig.tokens[].token`).
+pub fn decryptChannelSecrets(comptime T: type, allocator: std.mem.Allocator, config_path: []const u8, value: *T) !void {
+    if (comptime !@hasDecl(T, "secret_fields")) return;
+    inline for (T.secret_fields) |name| {
+        const FieldT = @FieldType(T, name);
+        if (FieldT == []const u8) {
+            try decryptSecretSlot(allocator, config_path, &@field(value.*, name));
+        } else if (FieldT == ?[]const u8) {
+            if (@field(value.*, name)) |*inner| try decryptSecretSlot(allocator, config_path, inner);
+        } else {
+            const Elem = @typeInfo(FieldT).pointer.child;
+            for (@constCast(@field(value.*, name))) |*item| {
+                try decryptChannelSecrets(Elem, allocator, config_path, item);
+            }
+        }
+    }
+}
+
 fn decryptSecretArray(
     allocator: std.mem.Allocator,
     config_path: []const u8,
@@ -1070,6 +1101,9 @@ fn parseChannels(self: *Config, channels_value: std.json.Value) !void {
                         if (ptr.size == .slice) {
                             const Elem = ptr.child;
                             const parsed = try parseMultiAccountChannel(Elem, self.allocator, channel_value);
+                            for (@constCast(parsed)) |*item| {
+                                try decryptChannelSecrets(Elem, self.allocator, self.config_path, item);
+                            }
                             if (parsed.len > 0) {
                                 @field(self.channels, field.name) = parsed;
                             }
@@ -1088,11 +1122,15 @@ fn parseChannels(self: *Config, channels_value: std.json.Value) !void {
                             }
                         } else if (comptime @hasField(Child, "account_id")) {
                             if (try parseSingleAccountChannel(Child, self.allocator, channel_value)) |parsed| {
-                                @field(self.channels, field.name) = parsed;
+                                var decrypted = parsed;
+                                try decryptChannelSecrets(Child, self.allocator, self.config_path, &decrypted);
+                                @field(self.channels, field.name) = decrypted;
                             }
                         } else {
                             if (parseInlineChannel(Child, self.allocator, channel_value)) |parsed| {
-                                @field(self.channels, field.name) = parsed;
+                                var decrypted = parsed;
+                                try decryptChannelSecrets(Child, self.allocator, self.config_path, &decrypted);
+                                @field(self.channels, field.name) = decrypted;
                             }
                         }
                     },

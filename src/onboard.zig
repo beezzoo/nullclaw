@@ -1136,7 +1136,12 @@ pub fn runQuickSetup(allocator: std.mem.Allocator, api_key: ?[]const u8, provide
     try stdout.writeAll("  Quick Setup -- generating config with sensible defaults...\n\n");
 
     // Load or create config
-    var cfg = Config.load(allocator) catch try initFreshConfig(allocator);
+    var cfg = Config.load(allocator) catch |err| switch (err) {
+        // Never replace a real config with a fresh one just because its
+        // secrets cannot be decrypted (missing/wrong external key).
+        error.SecretKeyUnavailable, error.SecretDecryptionFailed => return err,
+        else => try initFreshConfig(allocator),
+    };
     defer cfg.deinit();
     try ensureSecretsEncryptionEnabled(&cfg);
 
@@ -2314,7 +2319,12 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     var input_buf: [512]u8 = undefined;
 
     // Load existing or create fresh config
-    var cfg = Config.load(allocator) catch try initFreshConfig(allocator);
+    var cfg = Config.load(allocator) catch |err| switch (err) {
+        // Never replace a real config with a fresh one just because its
+        // secrets cannot be decrypted (missing/wrong external key).
+        error.SecretKeyUnavailable, error.SecretDecryptionFailed => return err,
+        else => try initFreshConfig(allocator),
+    };
     defer cfg.deinit();
     try ensureSecretsEncryptionEnabled(&cfg);
 

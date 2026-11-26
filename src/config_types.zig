@@ -602,6 +602,10 @@ pub const MaxConfig = struct {
     interactive: MaxInteractiveConfig = .{},
     require_mention: bool = false,
     streaming: bool = true,
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "bot_token", "webhook_secret" };
 };
 
 pub const TelegramConfig = struct {
@@ -652,6 +656,10 @@ pub const TelegramConfig = struct {
     pub fn isValidWebhookSecret(raw: []const u8) bool {
         return WebConfig.isValidAuthToken(raw);
     }
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "bot_token", "webhook_secret" };
 };
 
 pub const DiscordConfig = struct {
@@ -662,6 +670,10 @@ pub const DiscordConfig = struct {
     allow_from: []const []const u8 = &.{},
     require_mention: bool = false,
     intents: u32 = 37377, // GUILDS|GUILD_MESSAGES|MESSAGE_CONTENT|DIRECT_MESSAGES
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{"token"};
 };
 
 pub const SlackReceiveMode = enum {
@@ -689,6 +701,10 @@ pub const SlackConfig = struct {
     dm_policy: []const u8 = "pairing",
     group_policy: []const u8 = "mention_only",
     reply_to_mode: SlackReplyToMode = .off,
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "bot_token", "app_token", "signing_secret" };
 };
 
 pub const TeamsConfig = struct {
@@ -704,11 +720,19 @@ pub const TeamsConfig = struct {
     pub fn isValidWebhookSecret(raw: []const u8) bool {
         return WebConfig.isValidAuthToken(raw);
     }
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "client_secret", "webhook_secret" };
 };
 
 pub const WebhookConfig = struct {
     port: u16 = 8080,
     secret: ?[]const u8 = null,
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{"secret"};
 };
 
 pub const IMessageConfig = struct {
@@ -736,6 +760,10 @@ pub const MatrixConfig = struct {
     /// of directly to the homeserver. The homeserver field is still required
     /// for display and onboarding purposes.
     pantalaimon_proxy_url: ?[]const u8 = null,
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{"access_token"};
 };
 
 pub const MattermostConfig = struct {
@@ -749,6 +777,10 @@ pub const MattermostConfig = struct {
     chatmode: []const u8 = "oncall",
     onchar_prefixes: []const []const u8 = &.{ ">", "!" },
     require_mention: bool = true,
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{"bot_token"};
 };
 
 pub const WhatsAppConfig = struct {
@@ -761,6 +793,10 @@ pub const WhatsAppConfig = struct {
     group_allow_from: []const []const u8 = &.{},
     groups: []const []const u8 = &.{},
     group_policy: []const u8 = "allowlist",
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "access_token", "verify_token", "app_secret" };
 };
 
 pub const IrcConfig = struct {
@@ -775,6 +811,10 @@ pub const IrcConfig = struct {
     nickserv_password: ?[]const u8 = null,
     sasl_password: ?[]const u8 = null,
     tls: bool = true,
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "server_password", "nickserv_password", "sasl_password" };
 };
 
 pub const LarkReceiveMode = enum {
@@ -793,6 +833,10 @@ pub const LarkConfig = struct {
     receive_mode: LarkReceiveMode = .websocket,
     port: ?u16 = null,
     reaction_emojis: []const []const u8 = &.{},
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "app_secret", "encrypt_key", "verification_token" };
 };
 
 pub const DingTalkConfig = struct {
@@ -802,6 +846,10 @@ pub const DingTalkConfig = struct {
     allow_from: []const []const u8 = &.{},
     ai_card_template_id: ?[]const u8 = null,
     ai_card_streaming_key: ?[]const u8 = null,
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{"client_secret"};
 };
 
 pub const WeChatConfig = struct {
@@ -815,6 +863,10 @@ pub const WeChatConfig = struct {
     /// Optional Official Account app secret (reserved for outbound API support).
     app_secret: ?[]const u8 = null,
     allow_from: []const []const u8 = &.{},
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "callback_token", "encoding_aes_key", "app_secret" };
 };
 
 pub const WeComConfig = struct {
@@ -827,6 +879,10 @@ pub const WeComConfig = struct {
     /// Expected receiver ID (typically CorpID) for decrypted callback validation.
     corp_id: ?[]const u8 = null,
     allow_from: []const []const u8 = &.{},
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "webhook_url", "callback_token", "encoding_aes_key" };
 };
 
 pub const WeixinConfig = struct {
@@ -838,6 +894,10 @@ pub const WeixinConfig = struct {
     /// Optional HTTP proxy URL for API requests.
     proxy: ?[]const u8 = null,
     allow_from: []const []const u8 = &.{},
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{"token"};
 };
 
 pub const SignalConfig = struct {
@@ -865,6 +925,10 @@ pub const EmailConfig = struct {
     poll_interval_secs: u64 = 60,
     allow_from: []const []const u8 = &.{},
     consent_granted: bool = true,
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{"password"};
 };
 
 pub const LineConfig = struct {
@@ -873,6 +937,10 @@ pub const LineConfig = struct {
     channel_secret: []const u8,
     port: u16 = 3000,
     allow_from: []const []const u8 = &.{},
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "access_token", "channel_secret" };
 };
 
 pub const QQGroupPolicy = enum {
@@ -895,6 +963,10 @@ pub const QQConfig = struct {
     group_policy: QQGroupPolicy = .allow,
     allowed_groups: []const []const u8 = &.{},
     allow_from: []const []const u8 = &.{},
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{ "app_secret", "bot_token" };
 };
 
 pub const OneBotConfig = struct {
@@ -903,6 +975,10 @@ pub const OneBotConfig = struct {
     access_token: ?[]const u8 = null,
     group_trigger_prefix: ?[]const u8 = null,
     allow_from: []const []const u8 = &.{},
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{"access_token"};
 };
 
 pub const MaixCamConfig = struct {
@@ -925,6 +1001,10 @@ pub const WebTokenIdentity = struct {
     token_env: ?[]const u8 = null,
     /// Identity granted to whoever presents the matching token.
     canonical: []const u8,
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    pub const secret_fields = [_][]const u8{"token"};
 };
 
 pub const WebConfig = struct {
@@ -1103,6 +1183,11 @@ pub const WebConfig = struct {
     pub fn isValidRelayTokenTtl(ttl_secs: u32) bool {
         return ttl_secs >= MIN_RELAY_TOKEN_TTL_SECS and ttl_secs <= MAX_RELAY_TOKEN_TTL_SECS;
     }
+
+    /// Fields stored as `enc2:` ciphertext in config.json when `secrets.encrypt`
+    /// is on (see Config.save / config_parse.decryptChannelSecrets).
+    /// `tokens` is a nested list; its entries declare their own `secret_fields`.
+    pub const secret_fields = [_][]const u8{ "auth_token", "relay_token", "tokens" };
 };
 
 pub const NostrConfig = struct {

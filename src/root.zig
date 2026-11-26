@@ -31,6 +31,7 @@ pub const workspace_audit = @import("workspace_audit.zig");
 pub const audit = @import("audit/root.zig");
 pub const capabilities = @import("capabilities.zig");
 pub const config_mutator = @import("config_mutator.zig");
+pub const config_reseal = @import("config_reseal.zig");
 pub const service = @import("service.zig");
 pub const daemon = @import("daemon.zig");
 pub const control_plane = @import("control_plane.zig");
