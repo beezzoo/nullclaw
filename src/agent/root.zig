@@ -3670,7 +3670,7 @@ pub const Agent = struct {
             m[i] = msg.toChatMessage();
         }
 
-        const image_marker_count = multimodal.countImageMarkersInLastUser(m);
+        const image_marker_count = multimodal.countImageMarkersInTurnUser(m);
         if (image_marker_count == 0) {
             return m;
         }

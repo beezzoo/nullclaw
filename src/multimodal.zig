@@ -276,16 +276,10 @@ pub fn prepareMessagesForProvider(
 ) ![]ChatMessage {
     const result = try arena.alloc(ChatMessage, messages.len);
 
-    // Only process the last user message — earlier images are already consumed
-    // and their temp files may be gone. This avoids re-encoding on every iteration.
-    var last_user_idx: ?usize = null;
-    for (0..messages.len) |j| {
-        const idx = messages.len - 1 - j;
-        if (messages[idx].role == .user) {
-            last_user_idx = idx;
-            break;
-        }
-    }
+    // Only process the current turn's user message — earlier turns' images are
+    // already consumed and their temp files may be gone. Within the turn the
+    // images are re-attached on every iteration (tool results are user-role too).
+    const last_user_idx = lastTurnUserIndex(messages);
 
     for (messages, 0..) |msg, i| {
         if (msg.role != .user or msg.content.len == 0 or i != (last_user_idx orelse messages.len)) {
@@ -406,15 +400,29 @@ pub fn countImageMarkers(messages: []const ChatMessage) usize {
 }
 
 /// Count image markers in the most recent user message only.
-pub fn countImageMarkersInLastUser(messages: []const ChatMessage) usize {
+pub fn countImageMarkersInTurnUser(messages: []const ChatMessage) usize {
+    const idx = lastTurnUserIndex(messages) orelse return 0;
+    return countImageMarkersInText(messages[idx].content);
+}
+
+/// Runtime-generated user-role messages (tool results, nudges) that are not
+/// the user's own words for the current turn.
+fn isRuntimeUserMessage(content: []const u8) bool {
+    return std.mem.startsWith(u8, content, "[Tool results]") or
+        std.mem.startsWith(u8, content, "SYSTEM: ");
+}
+
+/// Index of the user message that carries the current turn's input: the last
+/// non-empty user-role message that is not a runtime-generated one.
+pub fn lastTurnUserIndex(messages: []const ChatMessage) ?usize {
     var i = messages.len;
     while (i > 0) : (i -= 1) {
-        const idx = i - 1;
-        const msg = messages[idx];
+        const msg = messages[i - 1];
         if (msg.role != .user or msg.content.len == 0) continue;
-        return countImageMarkersInText(msg.content);
+        if (isRuntimeUserMessage(msg.content)) continue;
+        return i - 1;
     }
-    return 0;
+    return null;
 }
 
 /// Strip image markers from messages and return modified copy.
@@ -422,14 +430,7 @@ pub fn countImageMarkersInLastUser(messages: []const ChatMessage) usize {
 pub fn stripImageMarkers(arena: std.mem.Allocator, messages: []const ChatMessage) ![]ChatMessage {
     const result = try arena.alloc(ChatMessage, messages.len);
 
-    var last_user_idx: ?usize = null;
-    for (0..messages.len) |j| {
-        const idx = messages.len - 1 - j;
-        if (messages[idx].role == .user) {
-            last_user_idx = idx;
-            break;
-        }
-    }
+    const last_user_idx = lastTurnUserIndex(messages);
 
     for (messages, 0..) |msg, i| {
         if (msg.role != .user or i != (last_user_idx orelse messages.len)) {
@@ -971,11 +972,92 @@ test "countImageMarkers counts user image markers only" {
     try std.testing.expectEqual(@as(usize, 3), countImageMarkers(&msgs));
 }
 
-test "countImageMarkersInLastUser only counts latest user message" {
+test "countImageMarkersInTurnUser only counts latest user message" {
     const msgs = [_]ChatMessage{
         ChatMessage.user("Old [IMAGE:/tmp/old.png]"),
         ChatMessage.assistant("ack"),
         ChatMessage.user("No image here"),
     };
-    try std.testing.expectEqual(@as(usize, 0), countImageMarkersInLastUser(&msgs));
+    try std.testing.expectEqual(@as(usize, 0), countImageMarkersInTurnUser(&msgs));
+}
+
+test "countImageMarkersInTurnUser skips tool results and runtime nudges" {
+    const msgs = [_]ChatMessage{
+        ChatMessage.user("Look [IMAGE:/tmp/shot.png]"),
+        ChatMessage.assistant("<tool_call>ls</tool_call>"),
+        ChatMessage.user("[Tool results]\n<tool_result name=\"shell\" status=\"ok\">x</tool_result>"),
+        ChatMessage.user("SYSTEM: Your previous reply was empty."),
+    };
+    try std.testing.expectEqual(@as(usize, 1), countImageMarkersInTurnUser(&msgs));
+    try std.testing.expectEqual(@as(?usize, 0), lastTurnUserIndex(&msgs));
+}
+
+test "prepareMessagesForProvider keeps turn image attached after tool results" {
+    const arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_mut = arena_impl;
+    defer arena_mut.deinit();
+    const arena = arena_mut.allocator();
+
+    var msgs = [_]ChatMessage{
+        ChatMessage.user("Analyze [IMAGE:data:image/png;base64,iVBORw0KGgo=]"),
+        ChatMessage.assistant("<tool_call>ls</tool_call>"),
+        ChatMessage.user("[Tool results]\n<tool_result name=\"shell\" status=\"ok\">x</tool_result>"),
+    };
+
+    const result = try prepareMessagesForProvider(arena, &msgs, .{});
+    try std.testing.expect(result[0].content_parts != null);
+    try std.testing.expect(result[0].content_parts.?[1] == .image_base64);
+    try std.testing.expect(result[2].content_parts == null);
+}
+
+test "prepareMessagesForProvider does not resend previous turn image" {
+    const arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_mut = arena_impl;
+    defer arena_mut.deinit();
+    const arena = arena_mut.allocator();
+
+    var msgs = [_]ChatMessage{
+        ChatMessage.user("Old [IMAGE:data:image/png;base64,iVBORw0KGgo=]"),
+        ChatMessage.assistant("Seen it"),
+        ChatMessage.user("Text only now"),
+        ChatMessage.assistant("<tool_call>ls</tool_call>"),
+        ChatMessage.user("[Tool results]\nok"),
+    };
+
+    const result = try prepareMessagesForProvider(arena, &msgs, .{});
+    for (result) |m| try std.testing.expect(m.content_parts == null);
+}
+
+test "prepareMessagesForProvider degrades to note when turn image file is missing" {
+    const arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_mut = arena_impl;
+    defer arena_mut.deinit();
+    const arena = arena_mut.allocator();
+
+    var msgs = [_]ChatMessage{
+        ChatMessage.user("See [IMAGE:/tmp/nullclaw_definitely_missing_image.png]"),
+        ChatMessage.assistant("<tool_call>ls</tool_call>"),
+        ChatMessage.user("[Tool results]\nok"),
+    };
+
+    const result = try prepareMessagesForProvider(arena, &msgs, .{ .skip_dir_check = true });
+    const parts = result[0].content_parts.?;
+    try std.testing.expect(parts[parts.len - 1] == .text);
+    try std.testing.expect(std.mem.indexOf(u8, parts[parts.len - 1].text, "Failed to load image") != null);
+}
+
+test "stripImageMarkers targets turn message after tool results" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "Inspect [IMAGE:/tmp/a.png]" },
+        .{ .role = .assistant, .content = "<tool_call>ls</tool_call>" },
+        .{ .role = .user, .content = "[Tool results]\nok" },
+    };
+
+    const stripped = try stripImageMarkers(arena_impl.allocator(), &messages);
+    try std.testing.expect(std.mem.indexOf(u8, stripped[0].content, "[IMAGE:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, stripped[0].content, "1 image(s) omitted") != null);
+    try std.testing.expectEqualStrings("[Tool results]\nok", stripped[2].content);
 }
