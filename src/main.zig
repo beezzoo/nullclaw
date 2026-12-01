@@ -4163,13 +4163,30 @@ fn writeConfigValueResult(path: []const u8, value_json: []const u8) void {
     writeRenderedJsonLine(appendConfigValueResult, .{ path, value_json });
 }
 
+/// For `config get --reveal`: a JSON string value is returned unquoted, with an
+/// `enc2:` secret decrypted using the same key resolution as config loading
+/// (NULLCLAW_SECRET_KEY_FILE, else `<config_dir>/.secret_key`). Non-string
+/// values are returned as their JSON text.
+fn revealConfigValue(allocator: std.mem.Allocator, config_dir: []const u8, value_json: []const u8) ![]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, value_json, .{}) catch
+        return try allocator.dupe(u8, value_json);
+    defer parsed.deinit();
+    const str = switch (parsed.value) {
+        .string => |v| v,
+        else => return try allocator.dupe(u8, value_json),
+    };
+    if (!yc.security.secrets.SecretStore.isEncrypted(str)) return try allocator.dupe(u8, str);
+    const store = yc.security.secrets.SecretStore.init(config_dir, true);
+    return try store.decryptSecret(allocator, str);
+}
+
 fn printConfigUsage() void {
     std.debug.print(std.fmt.comptimePrint(
         \\Usage: nullclaw config <{s}> [args]
         \\
         \\Commands:
         \\  show [--json]                  Print config.json as JSON
-        \\  get <path> [--json]            Read a dotted config path
+        \\  get <path> [--json|--reveal]   Read a dotted config path (--reveal: decrypt enc2: secrets, print raw)
         \\  set <path> <value> [--json]    Persist a dotted config value
         \\  unset <path> [--json]          Remove/reset a dotted config value
         \\  reload [--json]                Re-read config.json from disk
@@ -4261,7 +4278,8 @@ fn runConfig(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
     }
 
     if (std.mem.eql(u8, subcmd, "get")) {
-        if (sub_args.len < 2 or sub_args.len > 3 or (sub_args.len == 3 and !std.mem.eql(u8, sub_args[2], "--json"))) {
+        const reveal = sub_args.len == 3 and std.mem.eql(u8, sub_args[2], "--reveal");
+        if (sub_args.len < 2 or sub_args.len > 3 or (sub_args.len == 3 and !reveal and !std.mem.eql(u8, sub_args[2], "--json"))) {
             printConfigUsage();
             std_compat.process.exit(1);
         }
@@ -4290,6 +4308,21 @@ fn runConfig(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
         };
         if (value_json) |value| {
             defer allocator.free(value);
+            if (reveal) {
+                const config_path = try yc.config_mutator.defaultConfigPath(allocator);
+                defer allocator.free(config_path);
+                const config_dir = std_compat.fs.path.dirname(config_path) orelse ".";
+                const plain = revealConfigValue(allocator, config_dir, value) catch |err| {
+                    std.debug.print("config get --reveal: cannot decrypt {s}: {s} ({s})\n", .{
+                        path, yc.security.secrets.SecretStore.describeKeyError(err), @errorName(err),
+                    });
+                    std_compat.process.exit(1);
+                };
+                defer allocator.free(plain);
+                printStdoutBytes(plain);
+                printStdoutBytes("\n");
+                return;
+            }
             if (hasJsonFlag(sub_args[2..])) {
                 writeConfigValueResult(path, value);
             } else {
@@ -7383,4 +7416,41 @@ test "appendAgentSessionTerminationJson renders terminated session payload" {
 
     try appendAgentSessionTerminationJson(&writer, "s-1");
     try std.testing.expectEqualStrings("{\"session_key\":\"s-1\",\"terminated\":true}", writer.buffered());
+}
+
+test "revealConfigValue decrypts enc2 string" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+
+    const store = yc.security.secrets.SecretStore.init(tmp_path, true);
+    const encrypted = try store.encryptSecret(std.testing.allocator, "123456:bot-token");
+    defer std.testing.allocator.free(encrypted);
+    const value_json = try std.fmt.allocPrint(std.testing.allocator, "\"{s}\"", .{encrypted});
+    defer std.testing.allocator.free(value_json);
+
+    const plain = try revealConfigValue(std.testing.allocator, tmp_path, value_json);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqualStrings("123456:bot-token", plain);
+}
+
+test "revealConfigValue passes plaintext string unquoted" {
+    const plain = try revealConfigValue(std.testing.allocator, "/nonexistent", "\"plain-token\"");
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqualStrings("plain-token", plain);
+}
+
+test "revealConfigValue keeps non-string JSON as-is" {
+    const out = try revealConfigValue(std.testing.allocator, "/nonexistent", "{\"a\":1}");
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("{\"a\":1}", out);
+}
+
+test "revealConfigValue fails on enc2 without a key" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    try std.testing.expect(std.meta.isError(revealConfigValue(std.testing.allocator, tmp_path, "\"enc2:00112233445566778899aabbccddeeff0011223344556677\"")));
 }
