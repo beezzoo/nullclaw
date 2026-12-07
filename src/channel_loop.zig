@@ -1513,7 +1513,12 @@ pub fn runTelegramLoop(
     const trans = config.audio_media;
     var trans_env_key: ?[]u8 = null;
     defer if (trans_env_key) |key| allocator.free(key);
-    if (config.getProviderKey(trans.provider) == null) {
+    // api_key_env configured but unset: fail closed (no transcription), never
+    // fall back to provider/generic env vars.
+    const trans_env_unresolved = config.providerUnresolvedApiKeyEnv(trans.provider);
+    if (trans_env_unresolved) |env_name| {
+        providers.api_key.logApiKeyEnvMissing(trans.provider, env_name);
+    } else if (config.getProviderKey(trans.provider) == null) {
         trans_env_key = providers.resolveApiKey(allocator, trans.provider, null) catch null;
     }
     if (config.getProviderKey(trans.provider) orelse trans_env_key) |key| {

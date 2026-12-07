@@ -604,6 +604,17 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
     }
 
     const configured_provider = findConfiguredProvider(ctx.manager.configured_providers, default_provider);
+    if (explicit_api_key == null) {
+        if (configured_provider) |entry| {
+            if (entry.unresolvedApiKeyEnv()) |env_name| {
+                // api_key_env configured but unset: fail closed, never borrow
+                // the default provider's key or a generic env fallback.
+                providers.api_key.logApiKeyEnvMissing(default_provider, env_name);
+                ctx.manager.completeTask(ctx.task_id, null, "ProviderApiKeyEnvMissing");
+                return;
+            }
+        }
+    }
     var api_key = resolveSubagentProviderApiKey(configured_provider, explicit_api_key, ctx.manager.api_key);
 
     // Fall back to provider env vars (e.g. ZAI_API_KEY) when neither the agent

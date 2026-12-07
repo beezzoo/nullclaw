@@ -7,6 +7,7 @@ const fs_compat = @import("fs_compat.zig");
 const model_refs = @import("model_refs.zig");
 const provider_names = @import("provider_names.zig");
 const pairing = @import("security/pairing.zig");
+const platform = @import("platform.zig");
 const secrets = @import("security/secrets.zig");
 pub const config_types = @import("config_types.zig");
 pub const config_parse = @import("config_parse.zig");
@@ -268,6 +269,67 @@ pub const Config = struct {
             if (provider_names.providerNamesMatch(e.name, name)) return e.api_key;
         }
         return null;
+    }
+
+    /// `api_key_env` name of a configured provider whose variable was unset or
+    /// empty at load (see `ProviderEntry.unresolvedApiKeyEnv`). Non-null means
+    /// the provider has no key and callers must fail closed.
+    pub fn providerUnresolvedApiKeyEnv(self: *const Config, name: []const u8) ?[]const u8 {
+        for (self.providers) |e| {
+            if (provider_names.providerNamesMatch(e.name, name)) return e.unresolvedApiKeyEnv();
+        }
+        return null;
+    }
+
+    /// Fill `api_key` of every provider entry that declares `api_key_env` from
+    /// that environment variable (trimmed, non-empty). Entries that also carry a
+    /// config `api_key` are left alone: `validate()` reports the conflict.
+    /// An unset/empty variable leaves `api_key` null (fail closed downstream).
+    pub fn resolveProviderApiKeyEnv(self: *Config) !void {
+        var needs_env = false;
+        for (self.providers) |entry| {
+            if (entry.api_key_env != null) needs_env = true;
+        }
+        if (!needs_env) return;
+        // `providers` is a const slice (may be static in tests): update a copy.
+        const updated = try self.allocator.dupe(config_types.ProviderEntry, self.providers);
+        self.providers = updated;
+        for (updated) |*entry| {
+            const env_name = entry.api_key_env orelse continue;
+            if (entry.api_key != null) continue;
+            if (!config_types.ProviderEntry.isValidApiKeyEnvName(env_name)) continue;
+            const raw = std_compat.process.getEnvVarOwned(self.allocator, env_name) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer self.allocator.free(raw);
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            entry.api_key = try self.allocator.dupe(u8, trimmed);
+            entry.api_key_from_env = true;
+        }
+    }
+
+    /// Check, against THIS process environment, that every `api_key_env` with a
+    /// valid name is set and non-empty. Prints one line per missing variable
+    /// (provider and variable names only, never values) prefixed by `label`
+    /// and returns how many are missing. Works on parsed and loaded configs.
+    pub fn checkProviderApiKeyEnv(self: *const Config, label: []const u8) usize {
+        var missing: usize = 0;
+        for (self.providers) |entry| {
+            const env_name = entry.api_key_env orelse continue;
+            if (!config_types.ProviderEntry.isValidApiKeyEnvName(env_name)) continue;
+            if (entry.api_key_from_env and entry.api_key != null) continue;
+            const present = blk: {
+                const raw = std_compat.process.getEnvVarOwned(self.allocator, env_name) catch break :blk false;
+                defer self.allocator.free(raw);
+                break :blk std.mem.trim(u8, raw, " \t\r\n").len > 0;
+            };
+            if (present) continue;
+            missing += 1;
+            if (!builtin.is_test) std.debug.print("{s}: models.providers.{s}.api_key_env: environment variable {s} is not set or empty\n", .{ label, entry.name, env_name });
+        }
+        return missing;
     }
 
     /// Convenience: API key for the default_provider.
@@ -549,6 +611,9 @@ pub const Config = struct {
 
         // Backfill runtime-derived fields not present in JSON
         try cfg.backfillRuntimeDerivedFields();
+
+        // models.providers.<name>.api_key_env -> api_key (runtime only)
+        try cfg.resolveProviderApiKeyEnv();
 
         // Environment variable overrides
         cfg.applyEnvOverrides();
@@ -1141,11 +1206,20 @@ pub const Config = struct {
             for (self.providers, 0..) |entry, i| {
                 try w.print("      \"{s}\": {{", .{entry.name});
                 var has_field = false;
-                if (entry.api_key) |key| {
+                // A key read from `api_key_env` is runtime-only: never persist it.
+                const persisted_key: ?[]const u8 = if (entry.api_key_from_env) null else entry.api_key;
+                if (persisted_key) |key| {
                     const encrypted_key = try self.encryptConfigSecret(&store, key);
                     defer if (encrypted_key) |value| self.allocator.free(value);
                     try w.print("\"api_key\": ", .{});
                     try writePrettyJsonInline(self.allocator, w, encrypted_key.?, "");
+                    has_field = true;
+                }
+                // Env var name, not a secret: written as-is (never encrypted).
+                if (entry.api_key_env) |env_name| {
+                    if (has_field) try w.print(", ", .{});
+                    try w.print("\"api_key_env\": ", .{});
+                    try writePrettyJsonInline(self.allocator, w, env_name, "");
                     has_field = true;
                 }
                 if (entry.base_url) |base| {
@@ -1673,6 +1747,8 @@ pub const Config = struct {
         InvalidHttpSearchFallbackProvider,
         InvalidProviderApiMode,
         InvalidProviderBaseUrl,
+        InvalidProviderApiKeyEnv,
+        ConflictingProviderApiKeySources,
         InvalidAudioMediaBaseUrl,
         InvalidMcpTransport,
         MissingMcpCommand,
@@ -1795,6 +1871,14 @@ pub const Config = struct {
         for (self.providers) |provider| {
             if (provider.api_mode == .invalid) {
                 return ValidationError.InvalidProviderApiMode;
+            }
+            if (provider.api_key_env) |env_name| {
+                if (!config_types.ProviderEntry.isValidApiKeyEnvName(env_name)) {
+                    return ValidationError.InvalidProviderApiKeyEnv;
+                }
+            }
+            if (provider.hasConflictingApiKeySources()) {
+                return ValidationError.ConflictingProviderApiKeySources;
             }
             if (provider.base_url) |base_url| {
                 if (!config_types.ProviderEntry.isValidBaseUrl(base_url)) {
@@ -2004,6 +2088,8 @@ pub const Config = struct {
             ValidationError.InvalidHttpSearchFallbackProvider => std.debug.print("Config error: http_request.search_fallback_providers entries must be valid providers and cannot be 'auto'.\n", .{}),
             ValidationError.InvalidProviderApiMode => std.debug.print("Config error: models.providers.<name>.api_mode must be 'chat_completions' or 'responses'.\n", .{}),
             ValidationError.InvalidProviderBaseUrl => std.debug.print("Config error: models.providers.<name>.base_url and custom: provider URLs must be absolute http(s) URLs with no query/fragment; plain HTTP is allowed only for localhost/private hosts.\n", .{}),
+            ValidationError.InvalidProviderApiKeyEnv => std.debug.print("Config error: models.providers.<name>.api_key_env must be an environment variable name matching ^[A-Za-z_][A-Za-z0-9_]*$.\n", .{}),
+            ValidationError.ConflictingProviderApiKeySources => std.debug.print("Config error: models.providers.<name> sets both 'api_key' and 'api_key_env'; keep exactly one key source (remove api_key to read the key from the environment).\n", .{}),
             ValidationError.InvalidAudioMediaBaseUrl => std.debug.print("Config error: tools.media.audio.models[0].base_url must be an absolute http(s) URL with no query/fragment; plain HTTP is allowed only for localhost/private hosts.\n", .{}),
             ValidationError.InvalidMcpTransport => std.debug.print("Config error: mcp_servers.<name>.transport must be 'stdio' or 'http'.\n", .{}),
             ValidationError.MissingMcpCommand => std.debug.print("Config error: mcp_servers.<name>.command is required when transport='stdio'.\n", .{}),
@@ -8818,4 +8904,161 @@ test "Config parseJson rejects truncated JSON" {
     };
     const result = cfg.parseJson(malformed_json);
     try std.testing.expect(std.meta.isError(result));
+}
+
+// ── models.providers.<name>.api_key_env ─────────────────────────
+
+const api_key_env_test_var = "NULLCLAW_TEST_PROVIDER_KEY_ENV_A";
+const api_key_env_test_unset_var = "NULLCLAW_TEST_PROVIDER_KEY_ENV_UNSET_ZZZ";
+
+test "api_key_env name validation accepts env identifiers only" {
+    const isValid = config_types.ProviderEntry.isValidApiKeyEnvName;
+    try std.testing.expect(isValid("TOKENPLAN_API_KEY"));
+    try std.testing.expect(isValid("_x1"));
+    try std.testing.expect(isValid("a"));
+    try std.testing.expect(!isValid(""));
+    try std.testing.expect(!isValid("1KEY"));
+    try std.testing.expect(!isValid("MY-KEY"));
+    try std.testing.expect(!isValid("MY KEY"));
+    try std.testing.expect(!isValid("$KEY"));
+    try std.testing.expect(!isValid("KEY="));
+}
+
+test "api_key_env resolves provider key from environment at load" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try platform.setProcessEnv(std.testing.allocator, api_key_env_test_var, "  test-env-key\n");
+    defer platform.setProcessEnv(std.testing.allocator, api_key_env_test_var, null) catch {};
+
+    var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = a };
+    try cfg.parseJson(
+        \\{"models": {"providers": {"tokenplan": {"api_key_env": "NULLCLAW_TEST_PROVIDER_KEY_ENV_A", "base_url": "https://example.com/v1"}}}}
+    );
+    try std.testing.expectEqualStrings(api_key_env_test_var, cfg.providers[0].api_key_env.?);
+    try std.testing.expect(cfg.getProviderKey("tokenplan") == null);
+
+    try cfg.resolveProviderApiKeyEnv();
+    try std.testing.expectEqualStrings("test-env-key", cfg.getProviderKey("tokenplan").?);
+    try std.testing.expect(cfg.providers[0].api_key_from_env);
+    try std.testing.expect(cfg.providerUnresolvedApiKeyEnv("tokenplan") == null);
+    try std.testing.expect(!cfg.providers[0].hasConflictingApiKeySources());
+    try std.testing.expectEqual(@as(usize, 0), cfg.checkProviderApiKeyEnv("test"));
+}
+
+test "api_key_env unset or empty leaves provider unresolved (fail closed)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try platform.setProcessEnv(std.testing.allocator, api_key_env_test_var, "  ");
+    defer platform.setProcessEnv(std.testing.allocator, api_key_env_test_var, null) catch {};
+
+    var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = a };
+    try cfg.parseJson(
+        \\{"models": {"providers": {
+        \\  "tokenplan": {"api_key_env": "NULLCLAW_TEST_PROVIDER_KEY_ENV_UNSET_ZZZ"},
+        \\  "omniroute": {"api_key_env": "NULLCLAW_TEST_PROVIDER_KEY_ENV_A"},
+        \\  "openrouter": {"api_key": "sk-config"}}}}
+    );
+    try cfg.resolveProviderApiKeyEnv();
+
+    try std.testing.expect(cfg.getProviderKey("tokenplan") == null);
+    try std.testing.expectEqualStrings(api_key_env_test_unset_var, cfg.providerUnresolvedApiKeyEnv("tokenplan").?);
+    try std.testing.expect(cfg.getProviderKey("omniroute") == null);
+    try std.testing.expectEqualStrings(api_key_env_test_var, cfg.providerUnresolvedApiKeyEnv("omniroute").?);
+    try std.testing.expect(cfg.providerUnresolvedApiKeyEnv("openrouter") == null);
+    try std.testing.expectEqual(@as(usize, 2), cfg.checkProviderApiKeyEnv("test"));
+}
+
+test "validation rejects api_key together with api_key_env" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try platform.setProcessEnv(std.testing.allocator, api_key_env_test_var, "test-env-key");
+    defer platform.setProcessEnv(std.testing.allocator, api_key_env_test_var, null) catch {};
+
+    var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = arena.allocator() };
+    try cfg.parseJson(
+        \\{"agents": {"defaults": {"model": {"primary": "tokenplan/m"}}},
+        \\ "models": {"providers": {"tokenplan": {"api_key": "sk-config", "api_key_env": "NULLCLAW_TEST_PROVIDER_KEY_ENV_A"}}}}
+    );
+    try cfg.resolveProviderApiKeyEnv();
+    // The config key is kept as-is (not replaced by the env value) and reported.
+    try std.testing.expectEqualStrings("sk-config", cfg.getProviderKey("tokenplan").?);
+    try std.testing.expect(cfg.providers[0].hasConflictingApiKeySources());
+    try std.testing.expectError(Config.ValidationError.ConflictingProviderApiKeySources, cfg.validate());
+}
+
+test "validation rejects malformed api_key_env name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = arena.allocator() };
+    try cfg.parseJson(
+        \\{"agents": {"defaults": {"model": {"primary": "tokenplan/m"}}},
+        \\ "models": {"providers": {"tokenplan": {"api_key_env": "TOKEN-PLAN"}}}}
+    );
+    try std.testing.expectError(Config.ValidationError.InvalidProviderApiKeyEnv, cfg.validate());
+}
+
+test "validation accepts api_key_env without api_key even when variable is unset" {
+    // Presence is checked by `config validate` / gateway startup against the
+    // service environment, not by validate(): `config set` must keep working
+    // from a shell without the service environment.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = arena.allocator() };
+    try cfg.parseJson(
+        \\{"agents": {"defaults": {"model": {"primary": "tokenplan/m"}}},
+        \\ "models": {"providers": {"tokenplan": {"api_key_env": "NULLCLAW_TEST_PROVIDER_KEY_ENV_UNSET_ZZZ"}}}}
+    );
+    try cfg.resolveProviderApiKeyEnv();
+    cfg.syncFlatFields();
+    try cfg.validate();
+}
+
+test "save roundtrip keeps api_key_env and never writes the env-sourced key" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base});
+    defer allocator.free(config_path);
+
+    try platform.setProcessEnv(allocator, api_key_env_test_var, "test-env-key-roundtrip");
+    defer platform.setProcessEnv(allocator, api_key_env_test_var, null) catch {};
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var cfg = Config{ .workspace_dir = base, .config_path = config_path, .allocator = arena.allocator() };
+    try cfg.parseJson(
+        \\{"models": {"providers": {
+        \\  "tokenplan": {"api_key_env": "NULLCLAW_TEST_PROVIDER_KEY_ENV_A", "base_url": "https://example.com/v1"},
+        \\  "openrouter": {"api_key": "sk-config-roundtrip"}}}}
+    );
+    try cfg.resolveProviderApiKeyEnv();
+    try cfg.save();
+
+    const file = try std_compat.fs.openFileAbsolute(config_path, .{});
+    defer file.close();
+    const content = try file.readToEndAlloc(allocator, 128 * 1024);
+    defer allocator.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, "test-env-key-roundtrip") == null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "sk-config-roundtrip") == null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"api_key_env\": \"NULLCLAW_TEST_PROVIDER_KEY_ENV_A\"") != null);
+
+    var reloaded_arena = std.heap.ArenaAllocator.init(allocator);
+    defer reloaded_arena.deinit();
+    var reloaded = Config{ .workspace_dir = base, .config_path = config_path, .allocator = reloaded_arena.allocator() };
+    try reloaded.parseJson(content);
+    var tokenplan: ?config_types.ProviderEntry = null;
+    for (reloaded.providers) |entry| {
+        if (std.mem.eql(u8, entry.name, "tokenplan")) tokenplan = entry;
+    }
+    try std.testing.expectEqualStrings(api_key_env_test_var, tokenplan.?.api_key_env.?);
+    try std.testing.expect(tokenplan.?.api_key == null);
+    try std.testing.expectEqualStrings("https://example.com/v1", tokenplan.?.base_url.?);
+    try std.testing.expectEqualStrings("sk-config-roundtrip", reloaded.getProviderKey("openrouter").?);
+    try reloaded.resolveProviderApiKeyEnv();
+    try std.testing.expectEqualStrings("test-env-key-roundtrip", reloaded.getProviderKey("tokenplan").?);
 }

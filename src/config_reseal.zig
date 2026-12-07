@@ -191,6 +191,7 @@ test "looksSecretKey flags credential names but not env references" {
     try std.testing.expect(looksSecretKey("webhook_secret"));
     try std.testing.expect(looksSecretKey("sasl_password"));
     try std.testing.expect(!looksSecretKey("token_env"));
+    try std.testing.expect(!looksSecretKey("api_key_env"));
     try std.testing.expect(!looksSecretKey("model"));
     try std.testing.expect(!looksSecretKey("allow_from"));
 }
@@ -259,4 +260,45 @@ test "reseal refuses when secrets.encrypt is disabled" {
     var cfg = Config{ .workspace_dir = "/tmp/yc", .config_path = "/tmp/yc/config.json", .allocator = std.testing.allocator };
     cfg.secrets.encrypt = false;
     try std.testing.expectError(error.EncryptionDisabled, reseal(std.testing.allocator, &cfg));
+}
+
+test "reseal keeps api_key_env as plain text and never persists the env-sourced key" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{base});
+    defer allocator.free(config_path);
+
+    const platform = @import("platform.zig");
+    try platform.setProcessEnv(allocator, "NULLCLAW_TEST_RESEAL_PROVIDER_KEY", "test-env-key-reseal");
+    defer platform.setProcessEnv(allocator, "NULLCLAW_TEST_RESEAL_PROVIDER_KEY", null) catch {};
+
+    const legacy =
+        \\{"models": {"providers": {
+        \\  "tokenplan": {"api_key_env": "NULLCLAW_TEST_RESEAL_PROVIDER_KEY", "base_url": "https://example.com/v1"},
+        \\  "openrouter": {"api_key": "sk-plain-provider"}}}}
+    ;
+    try std_compat.fs.Dir.wrap(tmp.dir).writeFile(.{ .sub_path = "config.json", .data = legacy });
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var cfg = Config{ .workspace_dir = base, .config_path = config_path, .allocator = arena.allocator() };
+    try cfg.parseJson(legacy);
+    try cfg.resolveProviderApiKeyEnv(); // as Config.load does
+
+    var report = try reseal(allocator, &cfg);
+    defer report.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), report.encrypted_paths.len);
+    try std.testing.expect(containsPath(report.encrypted_paths, "models.providers.openrouter.api_key"));
+    try std.testing.expect(!containsPath(report.encrypted_paths, "models.providers.tokenplan.api_key_env"));
+    try std.testing.expectEqual(@as(usize, 0), report.plaintext_suspects.len);
+
+    const content = try readFile(allocator, config_path);
+    defer allocator.free(content);
+    try std.testing.expect(std.mem.indexOf(u8, content, "test-env-key-reseal") == null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"api_key_env\": \"NULLCLAW_TEST_RESEAL_PROVIDER_KEY\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"tokenplan\": {\"api_key\"") == null);
 }

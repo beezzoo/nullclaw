@@ -878,6 +878,9 @@ fn runGateway(allocator: std.mem.Allocator, sub_args: []const []const u8) !void 
         yc.config.Config.printValidationError(err);
         std_compat.process.exit(1);
     };
+    // Unset api_key_env vars only disable their provider (fail closed per
+    // request); surface them at startup instead of on the first request.
+    _ = cfg.checkProviderApiKeyEnv("Warning");
     applyRuntimeProviderOverrides(&cfg);
 
     try yc.daemon.run(allocator, &cfg, cfg.gateway.host, cfg.gateway.port);
@@ -3979,6 +3982,10 @@ fn resolveWorkspaceAuditTriageApiKey(
     cfg: *const yc.config.Config,
     provider_name: []const u8,
 ) !?[]u8 {
+    if (cfg.providerUnresolvedApiKeyEnv(provider_name)) |env_name| {
+        yc.providers.api_key.logApiKeyEnvMissing(provider_name, env_name);
+        return error.ProviderApiKeyEnvMissing;
+    }
     if (cfg.getProviderKey(provider_name)) |key| {
         const trimmed = std.mem.trim(u8, key, " \t\r\n");
         if (trimmed.len > 0) return try allocator.dupe(u8, trimmed);
@@ -4190,7 +4197,9 @@ fn printConfigUsage() void {
         \\  set <path> <value> [--json]    Persist a dotted config value
         \\  unset <path> [--json]          Remove/reset a dotted config value
         \\  reload [--json]                Re-read config.json from disk
-        \\  validate [json] [--json]       Validate current or proposed config JSON
+        \\  validate [json] [--json] [--no-env]
+        \\                                 Validate current or proposed config JSON
+        \\                                 (current: api_key_env vars must be set; --no-env skips)
         \\  reseal                         Re-save config.json: secrets -> enc2:, paired_tokens -> hashes
         \\
     , .{CONFIG_SUBCOMMANDS}), .{});
@@ -4408,10 +4417,13 @@ fn runConfig(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
     if (std.mem.eql(u8, subcmd, "validate")) {
         var payload: ?[]const u8 = null;
         var json_mode = false;
+        var check_env = true;
         var i: usize = 1;
         while (i < sub_args.len) : (i += 1) {
             if (std.mem.eql(u8, sub_args[i], "--json")) {
                 json_mode = true;
+            } else if (std.mem.eql(u8, sub_args[i], "--no-env")) {
+                check_env = false;
             } else if (payload == null) {
                 payload = sub_args[i];
             } else {
@@ -4432,6 +4444,21 @@ fn runConfig(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
                 std.debug.print("Current config is invalid: {s}\n", .{@errorName(err)});
                 std_compat.process.exit(1);
             };
+            // api_key_env variables must exist in the environment the check
+            // runs in (fail closed); --no-env skips this when validating
+            // outside the service environment.
+            if (check_env) {
+                const missing = yc.config_mutator.countMissingProviderApiKeyEnvCurrent(allocator) catch |err| {
+                    if (json_mode) writeJsonError("config_invalid", @errorName(err), null);
+                    std.debug.print("Current config is invalid: {s}\n", .{@errorName(err)});
+                    std_compat.process.exit(1);
+                };
+                if (missing > 0) {
+                    if (json_mode) writeJsonError("config_invalid", "ProviderApiKeyEnvMissing", null);
+                    std.debug.print("Current config is invalid: ProviderApiKeyEnvMissing ({d} variable(s); run under the service environment, or pass --no-env to skip this check)\n", .{missing});
+                    std_compat.process.exit(1);
+                }
+            }
         }
 
         if (json_mode) {

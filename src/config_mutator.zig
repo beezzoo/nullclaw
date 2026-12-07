@@ -407,6 +407,29 @@ pub fn validateCurrentConfig(allocator: std.mem.Allocator) !void {
     try validateCandidateJson(arena.allocator(), config_path, data.content);
 }
 
+/// `config validate` (current config): count `models.providers.<name>.api_key_env`
+/// variables that are unset or empty in this process environment (names are
+/// printed, values never). Run it under the service environment.
+pub fn countMissingProviderApiKeyEnvCurrent(allocator: std.mem.Allocator) !usize {
+    const config_path = try defaultConfigPath(allocator);
+    defer allocator.free(config_path);
+
+    const data = try readConfigOrDefault(allocator, config_path);
+    defer allocator.free(data.content);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config_dir = std_compat.fs.path.dirname(config_path) orelse return error.InvalidPath;
+    var cfg = config_mod.Config{
+        .workspace_dir = try config_paths.defaultWorkspaceDirFromConfigDir(a, config_dir),
+        .config_path = config_path,
+        .allocator = a,
+    };
+    try cfg.parseJson(data.content);
+    return cfg.checkProviderApiKeyEnv("Config error");
+}
+
 pub fn mutateDefaultConfig(
     allocator: std.mem.Allocator,
     action: MutationAction,

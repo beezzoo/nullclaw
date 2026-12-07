@@ -1426,6 +1426,8 @@ pub fn appendOrReplaceProviderEntry(
             entries[out_idx] = .{
                 .name = try cfg.allocator.dupe(u8, provider_name),
                 .api_key = if (api_key) |value| try cfg.allocator.dupe(u8, value) else null,
+                // An explicit key replaces the env source; otherwise keep it.
+                .api_key_env = if (api_key == null) entry.api_key_env else null,
                 .base_url = if (base_url) |value| try cfg.allocator.dupe(u8, value) else null,
                 .native_tools = entry.native_tools,
                 .user_agent = entry.user_agent,

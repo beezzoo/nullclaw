@@ -2821,6 +2821,9 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
                         if (val.object.get("api_key")) |ak| {
                             pe.api_key = try parseApiKeyField(self, ak);
                         }
+                        if (val.object.get("api_key_env")) |ake| {
+                            if (ake == .string) pe.api_key_env = try self.allocator.dupe(u8, ake.string);
+                        }
                         if (val.object.get("base_url")) |ab| {
                             if (ab == .string) pe.base_url = try self.allocator.dupe(u8, ab.string);
                         }

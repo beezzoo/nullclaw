@@ -63,7 +63,23 @@ pub const ProviderEntry = struct {
     /// Usually a string API key/token.
     /// For providers that support structured credentials (e.g. Vertex service-account JSON),
     /// the parser accepts object/array JSON and stores it as a compact JSON string.
+    /// When `api_key_env` is set, this holds the key read from that variable
+    /// at `Config.load` (see `api_key_from_env`), never a config value.
     api_key: ?[]const u8 = null,
+    /// Name of an environment variable that holds this provider's API key
+    /// (`^[A-Za-z_][A-Za-z0-9_]*$`). Not a secret: saved as-is, never encrypted.
+    /// Key resolution order for a provider entry:
+    ///   1. `api_key_env` set -> the key comes ONLY from that variable. Unset or
+    ///      empty -> the provider has no key and every resolution path fails
+    ///      closed (no fallback to `api_key`, provider env vars,
+    ///      `NULLCLAW_API_KEY` or `API_KEY`).
+    ///   2. `api_key` and `api_key_env` both in config.json -> validation error.
+    ///   3. No `api_key_env` -> `api_key`, then provider env vars, then the
+    ///      generic fallbacks (unchanged behavior).
+    api_key_env: ?[]const u8 = null,
+    /// Runtime-only: `api_key` was filled from `api_key_env` by `Config.load`.
+    /// Config.save() never writes such a key back to config.json.
+    api_key_from_env: bool = false,
     base_url: ?[]const u8 = null,
     /// Whether this provider supports native OpenAI-style tool_calls.
     /// Set to false to use XML tool format via system prompt instead.
@@ -94,6 +110,30 @@ pub const ProviderEntry = struct {
     /// request bodies for OpenAI-compatible providers. The encoded value must
     /// be a JSON object.
     extra_body_params: ?[]const u8 = null,
+
+    /// Environment variable names accepted by `api_key_env`: `^[A-Za-z_][A-Za-z0-9_]*$`.
+    pub fn isValidApiKeyEnvName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
+        for (name[1..]) |ch| {
+            if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
+        }
+        return true;
+    }
+
+    /// `api_key` and `api_key_env` both came from config.json (two sources of truth).
+    pub fn hasConflictingApiKeySources(self: ProviderEntry) bool {
+        return self.api_key_env != null and self.api_key != null and !self.api_key_from_env;
+    }
+
+    /// Name of the `api_key_env` variable when it is configured but yielded no
+    /// key (unset or empty at load). Callers must fail closed on non-null:
+    /// never fall back to another key source.
+    pub fn unresolvedApiKeyEnv(self: ProviderEntry) ?[]const u8 {
+        const env_name = self.api_key_env orelse return null;
+        if (self.api_key != null) return null;
+        return env_name;
+    }
 
     /// Provider base URLs must be absolute http(s) URLs with no query/fragment.
     /// Plain HTTP is accepted only for local/private hosts so intentional

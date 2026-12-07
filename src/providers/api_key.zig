@@ -354,9 +354,12 @@ fn providerEnvCandidates(name: []const u8) [3][]const u8 {
 }
 
 /// Resolve API key with config providers as first priority, then env vars:
-///   1. providers[].api_key from config
+///   1. providers[].api_key from config, or the key `Config.load` read from
+///      providers[].api_key_env
 ///   2. Provider-specific env var (GROQ_API_KEY, etc.)
 ///   3. Generic fallbacks (NULLCLAW_API_KEY, API_KEY)
+/// A provider entry with `api_key_env` whose variable was unset/empty fails
+/// closed with `error.ProviderApiKeyEnvMissing` — steps 2-3 are never tried.
 pub fn resolveApiKeyFromConfig(
     allocator: std.mem.Allocator,
     provider_name: []const u8,
@@ -364,10 +367,25 @@ pub fn resolveApiKeyFromConfig(
 ) !?[]u8 {
     for (providers) |e| {
         if (provider_names.providerNamesMatch(e.name, provider_name)) {
+            if (e.unresolvedApiKeyEnv()) |env_name| {
+                logApiKeyEnvMissing(provider_name, env_name);
+                return error.ProviderApiKeyEnvMissing;
+            }
             if (e.api_key) |k| return try allocator.dupe(u8, k);
         }
     }
     return resolveApiKey(allocator, provider_name, null);
+}
+
+/// Log (name only, never a value) that a provider's `api_key_env` is unset.
+/// Skipped under `builtin.is_test`: the test runner fails tests that log errors,
+/// and the fail-closed tests exercise exactly this path.
+pub fn logApiKeyEnvMissing(provider_name: []const u8, env_name: []const u8) void {
+    if (builtin.is_test) return;
+    std.log.scoped(.provider).err(
+        "provider '{s}': models.providers.{s}.api_key_env names {s}, which is not set or empty; refusing to fall back to another key",
+        .{ provider_name, provider_name, env_name },
+    );
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -644,4 +662,35 @@ test "resolveApiKey qwen-portal prefers oauth env over dashscope key" {
     defer if (result) |value| std.testing.allocator.free(value);
     try std.testing.expect(result != null);
     try std.testing.expectEqualStrings("oauth-token", result.?);
+}
+
+test "resolveApiKeyFromConfig fails closed when api_key_env is unresolved" {
+    const allocator = std.testing.allocator;
+    // Generic and provider-specific fallbacks are set: none of them may be used.
+    try platform.setProcessEnv(allocator, "NULLCLAW_API_KEY", "test-generic-key");
+    defer platform.setProcessEnv(allocator, "NULLCLAW_API_KEY", null) catch {};
+    try platform.setProcessEnv(allocator, "GROQ_API_KEY", "test-groq-key");
+    defer platform.setProcessEnv(allocator, "GROQ_API_KEY", null) catch {};
+
+    const entries = [_]config_mod.ProviderEntry{
+        .{ .name = "tokenplan", .api_key_env = "NULLCLAW_TEST_PROVIDER_KEY_ENV_UNSET_ZZZ" },
+        .{ .name = "groq", .api_key_env = "NULLCLAW_TEST_PROVIDER_KEY_ENV_UNSET_ZZZ" },
+    };
+    try std.testing.expectError(error.ProviderApiKeyEnvMissing, resolveApiKeyFromConfig(allocator, "tokenplan", &entries));
+    try std.testing.expectError(error.ProviderApiKeyEnvMissing, resolveApiKeyFromConfig(allocator, "groq", &entries));
+
+    // A provider without api_key_env keeps the old fallback chain.
+    const fallback = (try resolveApiKeyFromConfig(allocator, "other-provider", &entries)).?;
+    defer allocator.free(fallback);
+    try std.testing.expectEqualStrings("test-generic-key", fallback);
+}
+
+test "resolveApiKeyFromConfig returns key resolved from api_key_env" {
+    const allocator = std.testing.allocator;
+    const entries = [_]config_mod.ProviderEntry{
+        .{ .name = "tokenplan", .api_key = "test-env-key", .api_key_env = "TOKENPLAN_API_KEY", .api_key_from_env = true },
+    };
+    const key = (try resolveApiKeyFromConfig(allocator, "tokenplan", &entries)).?;
+    defer allocator.free(key);
+    try std.testing.expectEqualStrings("test-env-key", key);
 }
